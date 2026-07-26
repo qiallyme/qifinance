@@ -16,6 +16,21 @@ The existing Accountability opening-debt RPC correctly debits Opening Balance Eq
 
 QiApi will own a canonical posting service. Callers send a posting template and positive display amounts; the server validates the referenced active ledger accounts, resolves any Financial Account to its `defaultLedgerAccountId`, constructs journal lines, verifies total debits equal total credits, and performs the mutation.
 
+### Transaction Amount Semantics
+
+Template-aware transactions separate concepts that the legacy signed `amount` field conflates:
+
+- `display_amount`: the positive event amount shown to the user;
+- `cash_effect_amount`: the signed movement through a Financial Account, nullable for a cash-free event and zero only where an explicit no-cash representation is needed for compatibility;
+- `posting_template`: the server-recognized accounting event;
+- template-specific posting context containing ledger-account roles, principal, interest, and optional obligation context.
+
+An opening debt has a positive `display_amount`, a null `cash_effect_amount`, no Financial Account, and an `opening_debt` template. It is neither income nor expense. A debt payment has a negative cash effect equal to principal plus interest, but only its Interest Expense journal line is an expense.
+
+The legacy `amount` column and signed request behavior remain supported for existing records and callers. New template-aware views, reports, Assistant calculations, receipt requirements, sent/received summaries, and forecasts derive accounting classification and account impact from authoritative journal lines and posting metadata rather than the legacy amount sign.
+
+Implementation includes a repository-wide audit of every `amount < 0`, `amount > 0`, sign-based sort/filter, and other signed-amount assumption in the frontend and central API. Each consumer is explicitly classified as legacy-compatible cash presentation or converted to journal-derived template-aware behavior.
+
 The supported templates are:
 
 | Template | Debit | Credit |
@@ -32,27 +47,62 @@ The API will reject zero or negative display amounts, missing accounts, inactive
 
 Existing sign-based transaction requests remain accepted for compatibility and continue to produce their established balanced two-line journals. New and updated QiFi entry points use posting templates.
 
+### Template Account Roles
+
+Every active account type is searchable through the reusable selector, but each template restricts each role:
+
+- Opening debt: configured Opening Balance Equity debit and selected active Liability credit.
+- Borrowed funds: Asset-backed Financial Account debit and selected active Liability credit.
+- Purchase on credit: selected active Expense or Asset debit and selected active Liability credit.
+- Debt payment: selected active Liability debit for principal, configured active Interest Expense debit for optional interest, and Asset-backed Financial Account credit for total.
+- General money out: selected valid posting-account debit and Asset-backed Financial Account credit.
+- General money in: Asset-backed Financial Account debit and selected valid posting-account credit.
+- Transfer or adjustment: explicit active debit and credit ledger accounts.
+
+Archived accounts render historical records but cannot be selected for new postings. Same-account lines are rejected unless a future template explicitly defines and validates a multi-line use case.
+
+### Protected System Accounts
+
+Opening Balance Equity, Interest Expense, Import Suspense, and other reserved accounts are resolved through protected workspace system-account configuration or stable protected IDs, never display names. The posting RPC verifies existence, active state, and required type before use. Configured or referenced system accounts cannot be deleted or changed to an incompatible type.
+
+### Financial Account Optionality
+
+`financial_account_id` becomes nullable through the database, generated types, mappers, schemas, routes, client types, and UI. Opening debt and explicit journal adjustments are normal transactions without a Financial Account. Transaction details, filters, reports, and ledger rendering tolerate its absence and show the actual journal accounts.
+
 ## Opening Debt and Accountability
 
 An opening debt entered through the shared form creates one normal transaction, one linked journal entry, and its balanced lines without requiring a Financial Account. The transaction records the posting template and relevant ledger-account context needed for safe editing.
 
-The same canonical service optionally creates an Accountability obligation in the same server-side operation. The operation stores explicit links among transaction, journal entry, obligation, liability account, and counterparty. A caller-supplied idempotency key prevents retries from creating duplicate transactions, journals, or obligations.
+The same canonical service optionally creates an Accountability obligation in the same database operation. The operation stores explicit links among transaction, journal entry, obligation, liability account, and counterparty. A caller-supplied idempotency key prevents retries from creating duplicate transactions, journals, or obligations.
 
 The Accountability opening-debt flow calls this same service with obligation creation enabled. The old `create_opening_debt` RPC remains only as a compatibility wrapper if a live caller still needs it; it delegates accounting work to the canonical implementation.
 
 Existing obligations remain readable. Editing obligation metadata such as due date, notes, or repayment tracking does not alter journal amounts. Accounting amount changes are rejected from the obligation endpoint and must use the linked transaction correction workflow.
 
+### Genuine Atomicity and Idempotency
+
+One database RPC/function provides the transaction boundary for transaction creation, journal entry creation, journal-line insertion, optional obligation creation, relationship links, repayment history, and idempotency record. No route performs a sequence of inserts followed by compensating cleanup.
+
+The database enforces a unique idempotency key scoped by workspace and operation type. Repeating a completed key returns the existing linked transaction, journal, and obligation result. Concurrent duplicate requests cannot create duplicate accounting records. Any validation or write failure rolls back every part of the mutation, including the idempotency record.
+
+### Repayment Integration
+
+A debt payment may reference an existing obligation. The atomic posting operation links the payment transaction to that obligation, records an immutable repayment-history item, applies only principal to outstanding principal, and keeps interest separate. It rejects principal greater than the remaining balance unless a future explicit overpayment treatment is selected. The journal remains the accounting authority; the obligation and repayment records provide operational tracking.
+
 ## Transaction Editing
 
-Editing a transaction sends the complete posting template and expected transaction identity. QiApi validates the replacement posting before changing authoritative state, then replaces the linked journal lines as one logical operation. The transaction keeps a single journal entry relationship, and retries do not append duplicate lines.
+Editing a transaction sends the complete posting template and expected transaction identity. QiApi checks the transaction's audit state before changing accounting:
 
-Changing an opening-debt amount updates its debit to Opening Balance Equity and credit to the linked Liability. If the transaction has a linked obligation, its accounting principal reference is updated only through this correction workflow; obligation-only edits cannot change it.
+- An unlocked, unreconciled manual draft may be edited in place atomically, retaining one journal-entry relationship without appending duplicate lines.
+- A reconciled, locked, reported, imported-finalized, or otherwise posted transaction cannot have journal lines silently replaced. The API rejects direct editing and requires an explicit correction operation that creates a reversal and replacement posting linked to the original.
 
-Legacy transactions without stored template metadata remain editable through their existing sign-based compatibility behavior. Their historical category values and journal records are preserved.
+Changing an opening-debt amount is an accounting correction. For an editable draft, the atomic correction updates its Opening Balance Equity debit, Liability credit, and linked obligation principal reference. For a protected transaction, reversal-and-repost preserves the original journal, creates linked reversing and replacement entries, and updates operational obligation state through the correction relationship.
+
+Obligation due dates, notes, collection status, and repayment notes remain independently editable. Obligation-only routes reject changes to original principal. Legacy transactions without stored template metadata retain compatible display and request behavior, subject to the same audit-state protection.
 
 ## Frontend Entry Model
 
-The shared `TransactionForm` becomes the one reusable entry surface for manual posts, account-ledger context, edits, Receipt Inbox creation, recurring schedules, and imported-transaction approval.
+`TransactionForm` remains the reusable surface for manual posts, contextual account creation, and transaction editing.
 
 The form separates:
 
@@ -64,13 +114,15 @@ The reusable ledger-account selector lists every active Asset, Liability, Equity
 
 For `financialAccountId` context, the form preselects that Financial Account as the source and resolves its default ledger only for posting. For `ledgerAccountId` context, it preselects that Chart of Accounts account as the current posting account. It never confuses those identifiers and never replaces valid context with `suspense-uncategorized`.
 
+Receipt review, imported-transaction approval, recurring schedules, and Accountability retain purpose-built interfaces. They share posting-template types, role validation, reusable account selectors, payload builders, API methods, and the canonical server posting service. No specialized flow maintains independent debit/credit guesses.
+
 ## Account Navigation and Ledger View
 
 Clicking an account row on `/accounts` uses router navigation to `/transactions?ledgerAccountId=<account-id>`. A separate visible Details/Edit action opens the existing inspection UI without triggering row navigation.
 
 The transactions route derives its selected account directly from URL search parameters on every render, so refresh, copied URLs, Back, and Forward preserve context.
 
-When `ledgerAccountId` is present, the page renders an account-ledger view from authoritative journal lines rather than signed transaction amounts. It shows account code, name, type, current balance, date, description, counterparty, debit, credit, running balance, and a link to full transaction details. Journal lines without a transaction remain readable, but canonical opening debts have a transaction link.
+When `ledgerAccountId` is present, the page renders an account-ledger view from authoritative journal lines rather than signed transaction amounts. It shows account code, name, type, current balance, date, description, counterparty, debit, credit, running balance, and a link to full transaction details when one exists. Journal lines without a transaction show journal-entry description, source, and metadata instead of a broken link.
 
 Running balance uses:
 
@@ -79,6 +131,8 @@ Running balance uses:
 - Clearing and Suspense: the existing established normal-balance rule stored for the account.
 
 Every journal line for the selected account is included regardless of whether the account was formerly labeled source or category.
+
+Ledger rows are ordered deterministically for calculation by effective entry date, posting timestamp, journal entry ID, and journal line ID. Running balances are calculated oldest-to-newest. The UI may display newest-first, but each row retains the running balance calculated at its deterministic chronological position.
 
 ## State Refresh
 
@@ -96,7 +150,21 @@ After every successful create, edit, approval, schedule generation, or obligatio
 
 Frontend tests cover Chart of Accounts row navigation, URL persistence, complete account-line rendering, normal-balance running totals, contextual preselection, all active account types, editing, and shared form behavior.
 
-QiApi unit and route tests cover each posting template, active-account and balance validation, idempotent opening debt, shared-form and Accountability equivalence, obligation linking, safe transaction correction, legacy expense/income compatibility, recurring and imported posting paths, and debit/credit equality.
+QiApi unit, database, and route tests cover each posting template, active-account and balance validation, idempotent opening debt, shared-form and Accountability equivalence, obligation linking, safe transaction correction, legacy expense/income compatibility, recurring and imported posting paths, and debit/credit equality.
+
+Regression coverage also proves:
+
+- opening debt has no income or expense classification;
+- cash-free transactions succeed without a Financial Account;
+- a failed posting leaves no partial transaction, journal, obligation, repayment, or idempotency record;
+- duplicate idempotency keys return the existing result;
+- reconciled or otherwise protected transactions cannot be silently rewritten;
+- reversal-and-repost preserves the original audit trail;
+- sign-based reports remain correct for legacy transactions;
+- template-aware reports derive meaning from journal lines;
+- obligation principal decreases only by payment principal, never interest;
+- repayment history is preserved;
+- ledger ordering and running balances are deterministic.
 
 Production smoke verifies Asset and Liability ledger URLs, contextual entry, expense posting, opening debt, borrowed funds, credit purchase, principal-only payment, principal-plus-interest payment, balances, journal lines, transaction details, and browser navigation behavior.
 
