@@ -155,12 +155,30 @@ CREATE TABLE IF NOT EXISTS public.transactions (
     description_clean TEXT NOT NULL,
     counterparty TEXT NOT NULL DEFAULT '',
     amount NUMERIC(15, 2) NOT NULL,
+    display_amount NUMERIC(15, 2) CHECK (display_amount IS NULL OR display_amount > 0),
+    cash_effect_amount NUMERIC(15, 2),
+    posting_template TEXT CHECK (
+      posting_template IS NULL OR posting_template IN (
+        'general_out',
+        'general_in',
+        'adjustment',
+        'opening_debt',
+        'borrowed_funds',
+        'credit_purchase',
+        'debt_payment'
+      )
+    ),
+    posting_context JSONB NOT NULL DEFAULT '{}'::jsonb,
     currency TEXT NOT NULL DEFAULT 'USD',
     category_id TEXT REFERENCES public.categories(id) ON DELETE SET NULL,
     classification_status TEXT NOT NULL DEFAULT 'unclassified' CHECK (classification_status IN ('unclassified', 'suggested', 'classified', 'needs_review')),
     journal_status TEXT NOT NULL DEFAULT 'not_posted' CHECK (journal_status IN ('not_posted', 'draft', 'posted')),
     tags TEXT[] NOT NULL DEFAULT '{}',
     source_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    primary_journal_entry_id UUID,
+    reversal_of_transaction_id UUID REFERENCES public.transactions(id) ON DELETE RESTRICT,
+    replacement_for_transaction_id UUID REFERENCES public.transactions(id) ON DELETE RESTRICT,
+    corrected_by_transaction_id UUID REFERENCES public.transactions(id) ON DELETE RESTRICT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -173,6 +191,10 @@ CREATE TABLE IF NOT EXISTS public.journal_entries (
     description TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'posted', 'void')),
     source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'import', 'assistant', 'system')),
+    obligation_id TEXT,
+    reversal_of_journal_entry_id UUID REFERENCES public.journal_entries(id) ON DELETE RESTRICT,
+    replacement_for_journal_entry_id UUID REFERENCES public.journal_entries(id) ON DELETE RESTRICT,
+    corrected_by_journal_entry_id UUID REFERENCES public.journal_entries(id) ON DELETE RESTRICT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     posted_at TIMESTAMPTZ
 );
@@ -231,6 +253,9 @@ CREATE TABLE IF NOT EXISTS public.obligations (
     workspace_id TEXT NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
     counterparty_id TEXT REFERENCES public.counterparties(id) ON DELETE SET NULL,
     transaction_id UUID REFERENCES public.transactions(id) ON DELETE SET NULL,
+    replacement_transaction_id UUID REFERENCES public.transactions(id) ON DELETE SET NULL,
+    correction_of_obligation_id TEXT REFERENCES public.obligations(id) ON DELETE RESTRICT,
+    liability_ledger_account_id TEXT REFERENCES public.ledger_accounts(id) ON DELETE RESTRICT,
     amount NUMERIC(15, 2) NOT NULL,
     type TEXT NOT NULL,
     description TEXT NOT NULL,
@@ -239,6 +264,79 @@ CREATE TABLE IF NOT EXISTS public.obligations (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Canonical template-aware finance posting.
+CREATE TABLE IF NOT EXISTS public.finance_system_accounts (
+    workspace_id TEXT NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    account_key TEXT NOT NULL CHECK (
+      account_key IN ('opening_balance_equity', 'interest_expense', 'import_suspense')
+    ),
+    ledger_account_id TEXT NOT NULL REFERENCES public.ledger_accounts(id) ON DELETE RESTRICT,
+    required_type TEXT NOT NULL CHECK (
+      required_type IN ('asset', 'liability', 'equity', 'revenue', 'expense', 'clearing', 'suspense')
+    ),
+    CONSTRAINT finance_system_account_role_type_check CHECK (
+      (account_key = 'opening_balance_equity' AND required_type = 'equity')
+      OR (account_key = 'interest_expense' AND required_type = 'expense')
+      OR (account_key = 'import_suspense' AND required_type = 'suspense')
+    ),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (workspace_id, account_key),
+    UNIQUE (workspace_id, ledger_account_id)
+);
+
+CREATE TABLE IF NOT EXISTS public.finance_posting_idempotency (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id TEXT NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    operation_type TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    transaction_id UUID REFERENCES public.transactions(id) ON DELETE RESTRICT,
+    journal_entry_id UUID REFERENCES public.journal_entries(id) ON DELETE RESTRICT,
+    obligation_id TEXT REFERENCES public.obligations(id) ON DELETE RESTRICT,
+    result JSONB,
+    completed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (BTRIM(operation_type) <> ''),
+    CHECK (BTRIM(idempotency_key) <> ''),
+    UNIQUE (workspace_id, operation_type, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS public.obligation_repayments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id TEXT NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    obligation_id TEXT NOT NULL REFERENCES public.obligations(id) ON DELETE RESTRICT,
+    transaction_id UUID NOT NULL REFERENCES public.transactions(id) ON DELETE RESTRICT,
+    journal_entry_id UUID NOT NULL REFERENCES public.journal_entries(id) ON DELETE RESTRICT,
+    principal_amount NUMERIC(15, 2) NOT NULL,
+    interest_amount NUMERIC(15, 2) NOT NULL,
+    remaining_principal NUMERIC(15, 2) NOT NULL,
+    reversal_of_repayment_id UUID REFERENCES public.obligation_repayments(id) ON DELETE RESTRICT,
+    is_reversal BOOLEAN NOT NULL DEFAULT FALSE,
+    notes TEXT NOT NULL DEFAULT '',
+    paid_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT obligation_repayment_amounts_check CHECK (
+      (is_reversal AND principal_amount <= 0 AND interest_amount <= 0)
+      OR
+      (NOT is_reversal AND principal_amount >= 0 AND interest_amount >= 0
+        AND principal_amount + interest_amount > 0)
+    ),
+    CHECK (remaining_principal >= 0),
+    UNIQUE (transaction_id)
+);
+
+ALTER TABLE public.transactions
+  DROP CONSTRAINT IF EXISTS transactions_primary_journal_entry_id_fkey;
+ALTER TABLE public.transactions
+  ADD CONSTRAINT transactions_primary_journal_entry_id_fkey
+  FOREIGN KEY (primary_journal_entry_id) REFERENCES public.journal_entries(id) ON DELETE SET NULL;
+
+ALTER TABLE public.journal_entries
+  DROP CONSTRAINT IF EXISTS journal_entries_obligation_id_fkey;
+ALTER TABLE public.journal_entries
+  ADD CONSTRAINT journal_entries_obligation_id_fkey
+  FOREIGN KEY (obligation_id) REFERENCES public.obligations(id) ON DELETE SET NULL;
 
 CREATE TABLE IF NOT EXISTS public.attachments (
     id TEXT PRIMARY KEY,
@@ -411,6 +509,12 @@ CREATE INDEX IF NOT EXISTS idx_journal_lines_entry ON public.journal_lines(journ
 CREATE INDEX IF NOT EXISTS idx_journal_lines_ledger_account ON public.journal_lines(ledger_account_id);
 CREATE INDEX IF NOT EXISTS idx_classification_rules_workspace ON public.classification_rules(workspace_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_attachments_transaction ON public.attachments(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_finance_posting_idempotency_lookup
+  ON public.finance_posting_idempotency(workspace_id, operation_type, idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_obligation_repayments_obligation
+  ON public.obligation_repayments(obligation_id, paid_at, id);
+CREATE INDEX IF NOT EXISTS idx_transactions_primary_journal
+  ON public.transactions(primary_journal_entry_id);
 
 -- ---------------------------------------------------------------------------
 -- Clean seed
@@ -463,6 +567,7 @@ INSERT INTO public.ledger_accounts (id, workspace_id, code, name, type, normal_b
   ('ledger-rent-lodging', 'default', '5070', 'Rent / Lodging', 'expense', 'debit', 'ledger-expenses', 'Rent and lodging'),
   ('ledger-professional-fees', 'default', '5080', 'Professional Fees', 'expense', 'debit', 'ledger-expenses', 'Legal, admin, and professional fees'),
   ('ledger-bank-fees', 'default', '5090', 'Bank Fees', 'expense', 'debit', 'ledger-expenses', 'Bank and processing fees'),
+  ('ledger-interest-expense', 'default', '5095', 'Interest Expense', 'expense', 'debit', 'ledger-expenses', 'Interest paid on debt obligations'),
   ('ledger-taxes-licenses', 'default', '5100', 'Taxes & Licenses', 'expense', 'debit', 'ledger-expenses', 'Business taxes and licenses'),
   ('ledger-uncategorized-expense', 'default', '5990', 'Uncategorized Expense', 'expense', 'debit', 'ledger-expenses', 'Expenses needing review'),
   ('ledger-clearing', 'default', '9000', 'Clearing', 'clearing', 'debit', NULL, 'Clearing accounts'),
@@ -477,6 +582,20 @@ ON CONFLICT (id) DO UPDATE SET
   parent_ledger_account_id = EXCLUDED.parent_ledger_account_id,
   description = EXCLUDED.description,
   is_active = TRUE,
+  updated_at = NOW();
+
+INSERT INTO public.finance_system_accounts (
+  workspace_id,
+  account_key,
+  ledger_account_id,
+  required_type
+) VALUES
+  ('default', 'opening_balance_equity', 'ledger-opening-balance-equity', 'equity'),
+  ('default', 'interest_expense', 'ledger-interest-expense', 'expense'),
+  ('default', 'import_suspense', 'ledger-import-suspense', 'suspense')
+ON CONFLICT (workspace_id, account_key) DO UPDATE SET
+  ledger_account_id = EXCLUDED.ledger_account_id,
+  required_type = EXCLUDED.required_type,
   updated_at = NOW();
 
 INSERT INTO public.financial_accounts (id, workspace_id, name, institution, account_mask, account_kind, source_provider, current_balance, currency, default_ledger_account_id) VALUES
@@ -560,6 +679,9 @@ ALTER TABLE public.journal_lines ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.classification_rules ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.counterparties ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.obligations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.finance_system_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.finance_posting_idempotency ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.obligation_repayments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.attachments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.statements ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.recurring_transactions ENABLE ROW LEVEL SECURITY;
@@ -584,5 +706,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
   public.statements,
   public.recurring_transactions
 TO service_role;
+
+GRANT SELECT, INSERT, UPDATE ON public.finance_system_accounts TO service_role;
+GRANT SELECT, INSERT, UPDATE ON public.finance_posting_idempotency TO service_role;
+GRANT SELECT, INSERT ON public.obligation_repayments TO service_role;
 
 GRANT SELECT, INSERT ON public.qifi_dirty_seed_archives TO service_role;
