@@ -190,6 +190,18 @@ CREATE INDEX IF NOT EXISTS idx_transactions_correction_links
     reversal_of_transaction_id,
     replacement_for_transaction_id
   );
+CREATE UNIQUE INDEX IF NOT EXISTS uq_transactions_one_reversal_per_original
+  ON public.transactions (reversal_of_transaction_id)
+  WHERE reversal_of_transaction_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_transactions_one_replacement_per_original
+  ON public.transactions (replacement_for_transaction_id)
+  WHERE replacement_for_transaction_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_journal_entries_one_reversal_per_original
+  ON public.journal_entries (reversal_of_journal_entry_id)
+  WHERE reversal_of_journal_entry_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_journal_entries_one_replacement_per_original
+  ON public.journal_entries (replacement_for_journal_entry_id)
+  WHERE replacement_for_journal_entry_id IS NOT NULL;
 
 INSERT INTO public.ledger_accounts (
   id,
@@ -397,7 +409,7 @@ CREATE OR REPLACE FUNCTION public.qifi_finance_posting_core(
 RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY INVOKER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_template TEXT := p_payload->>'postingTemplate';
@@ -412,6 +424,8 @@ DECLARE
   v_system_account_id TEXT;
   v_interest_account_id TEXT;
   v_liability_account_id TEXT;
+  v_linked_liability_account_id TEXT;
+  v_requested_liability_account_id TEXT;
   v_posting_account_id TEXT;
   v_account_type TEXT;
   v_transaction_id UUID := COALESCE(p_existing_transaction_id, gen_random_uuid());
@@ -447,6 +461,7 @@ DECLARE
   v_debit_total NUMERIC(15, 2);
   v_credit_total NUMERIC(15, 2);
   v_remaining_principal NUMERIC(15, 2);
+  v_applied_principal NUMERIC(15, 2) := 0;
   v_result JSONB;
 BEGIN
   IF NOT EXISTS (
@@ -659,7 +674,7 @@ BEGIN
     END IF;
 
     SELECT amount, liability_ledger_account_id
-    INTO v_remaining_principal, v_liability_account_id
+    INTO v_remaining_principal, v_linked_liability_account_id
     FROM public.obligations
     WHERE id = v_obligation_id
       AND workspace_id = p_workspace_id
@@ -668,10 +683,21 @@ BEGIN
     IF NOT FOUND THEN
       RAISE EXCEPTION 'active obligation % not found', v_obligation_id;
     END IF;
-    v_liability_account_id := COALESCE(
-      NULLIF(v_context->>'liabilityAccountId', ''),
-      v_liability_account_id
-    );
+    IF v_linked_liability_account_id IS NULL THEN
+      RAISE EXCEPTION
+        'obligation % has no linked liability account',
+        v_obligation_id;
+    END IF;
+    v_requested_liability_account_id :=
+      NULLIF(v_context->>'liabilityAccountId', '');
+    IF v_requested_liability_account_id IS NOT NULL
+      AND v_requested_liability_account_id
+        <> v_linked_liability_account_id
+    THEN
+      RAISE EXCEPTION
+        'debt payment liability must match linked obligation liability';
+    END IF;
+    v_liability_account_id := v_linked_liability_account_id;
     IF NOT EXISTS (
       SELECT 1
       FROM public.ledger_accounts
@@ -998,6 +1024,16 @@ BEGIN
         v_liability_account_id
       );
     ELSE
+      SELECT COALESCE(SUM(principal_amount), 0)
+      INTO v_applied_principal
+      FROM public.obligation_repayments
+      WHERE obligation_id = v_obligation_id;
+
+      IF v_display_amount < v_applied_principal THEN
+        RAISE EXCEPTION
+          'corrected principal cannot be less than applied principal';
+      END IF;
+
       UPDATE public.obligations
       SET counterparty_id = v_counterparty_id,
           transaction_id = v_transaction_id,
@@ -1006,14 +1042,32 @@ BEGIN
             THEN v_transaction_id
             ELSE replacement_transaction_id
           END,
-          amount = v_display_amount,
+          amount = v_display_amount - v_applied_principal,
           description = v_description,
           due_date = COALESCE(
             NULLIF(p_payload->'obligation'->>'dueDate', '')::DATE,
             due_date
           ),
           incurred_date = v_transaction_date,
-          status = CASE WHEN v_display_amount > 0 THEN 'active' ELSE status END,
+          status = CASE
+            WHEN v_display_amount - v_applied_principal = 0 THEN 'resolved'
+            ELSE 'active'
+          END,
+          settled_at = CASE
+            WHEN v_display_amount - v_applied_principal = 0
+            THEN COALESCE(settled_at, NOW())
+            ELSE NULL
+          END,
+          settlement_transaction_id = CASE
+            WHEN v_display_amount - v_applied_principal = 0
+            THEN settlement_transaction_id
+            ELSE NULL
+          END,
+          settlement_journal_entry_id = CASE
+            WHEN v_display_amount - v_applied_principal = 0
+            THEN settlement_journal_entry_id
+            ELSE NULL
+          END,
           originating_journal_entry_id = v_journal_entry_id,
           liability_ledger_account_id = v_liability_account_id,
           updated_at = NOW()
@@ -1112,8 +1166,8 @@ CREATE OR REPLACE FUNCTION public.post_finance_transaction(
 )
 RETURNS JSONB
 LANGUAGE plpgsql
-SECURITY INVOKER
-SET search_path = public
+SECURITY DEFINER
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_idempotency_id UUID;
@@ -1183,8 +1237,8 @@ CREATE OR REPLACE FUNCTION public.correct_finance_transaction(
 )
 RETURNS JSONB
 LANGUAGE plpgsql
-SECURITY INVOKER
-SET search_path = public
+SECURITY DEFINER
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_idempotency_id UUID;
@@ -1238,6 +1292,11 @@ BEGIN
   FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'transaction % not found', p_transaction_id;
+  END IF;
+  IF v_original.corrected_by_transaction_id IS NOT NULL THEN
+    RAISE EXCEPTION
+      'transaction % has already been corrected',
+      p_transaction_id;
   END IF;
 
   SELECT *
@@ -1589,7 +1648,7 @@ REVOKE ALL ON FUNCTION public.qifi_finance_posting_core(
   UUID,
   UUID,
   TEXT
-) FROM PUBLIC, anon, authenticated;
+) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.post_finance_transaction(
   TEXT,
   TEXT,
@@ -1611,13 +1670,6 @@ REVOKE ALL ON FUNCTION public.create_opening_debt(
   DATE
 ) FROM PUBLIC, anon, authenticated;
 
-GRANT EXECUTE ON FUNCTION public.qifi_finance_posting_core(
-  TEXT,
-  JSONB,
-  UUID,
-  UUID,
-  TEXT
-) TO service_role;
 GRANT EXECUTE ON FUNCTION public.post_finance_transaction(
   TEXT,
   TEXT,
