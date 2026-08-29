@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Nunito", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "Nunito", ui-sans-serif, system-ui, sans-serif;
-  --font-display: "Quicksand", sans-serif;
+  --font-sans: "Verdana", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Verdana", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Verdana", sans-serif;
 }
 
 @layer base {
