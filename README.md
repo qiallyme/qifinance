@@ -16,10 +16,10 @@ npm install
 npm run dev
 ```
 
-The web app uses the centralized Qi API at `https://api.qially.com`. Override it only for local development in `app/qifinance-web/.env`:
+The web app uses the centralized Qi API at `https://api.askcody.me`. Override it only for local development in `app/qifinance-web/.env`:
 
 ```ini
-VITE_QIFINANCE_API_BASE_URL="https://api.qially.com"
+VITE_QIFINANCE_API_BASE_URL="https://api.askcody.me"
 ```
 
 ## API and Authentication

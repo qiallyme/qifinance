@@ -1,4 +1,4 @@
-const apiBase = process.env.QIFI_API_BASE_URL || 'https://api.qially.com';
+const apiBase = process.env.QIFI_API_BASE_URL || 'https://api.askcody.me';
 const supabaseUrl = process.env.QIFI_SUPABASE_URL;
 const publishableKey = process.env.QIFI_SUPABASE_PUBLISHABLE_KEY;
 const email = process.env.QIFI_SMOKE_EMAIL;

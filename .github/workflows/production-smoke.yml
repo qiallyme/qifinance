@@ -48,7 +48,7 @@ jobs:
 
       - name: Run isolated authenticated smoke test with cleanup
         env:
-          QIFI_API_BASE_URL: https://api.qially.com
+          QIFI_API_BASE_URL: https://api.askcody.me
           QIFI_SUPABASE_URL: ${{ secrets.QIFI_SUPABASE_URL }}
           QIFI_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.QIFI_SUPABASE_PUBLISHABLE_KEY }}
           QIFI_SMOKE_EMAIL: ${{ secrets.QIFI_SMOKE_EMAIL }}

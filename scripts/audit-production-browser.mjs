@@ -52,7 +52,7 @@ try {
       if (!failure.includes('ERR_ABORTED')) runtimeErrors.push(`network: ${request.method()} ${request.url()} (${failure})`);
     });
 
-    await page.goto('https://fi.qially.com/', { waitUntil: 'networkidle' });
+    await page.goto('https://finance.askcody.me/', { waitUntil: 'networkidle' });
     await recordStage(`${viewport.name}: production login loaded; selecting passphrase mode.`);
     await page.getByRole('button', { name: 'Or unlock with passphrase' }).click();
     await recordStage(`${viewport.name}: passphrase mode selected; entering session token.`);
@@ -65,7 +65,7 @@ try {
 
     for (const route of routes) {
       await recordStage(`${viewport.name}: auditing ${route}.`);
-      await page.goto(`https://fi.qially.com/#${route}`, { waitUntil: 'networkidle' });
+      await page.goto(`https://finance.askcody.me/#${route}`, { waitUntil: 'networkidle' });
       await page.waitForTimeout(250);
       const layout = await page.evaluate(() => ({
         viewportWidth: window.innerWidth,
@@ -84,7 +84,7 @@ try {
   const pwaContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
   await recordStage('Viewport routes passed; auditing production PWA control.');
   const pwaPage = await pwaContext.newPage();
-  await pwaPage.goto('https://fi.qially.com/', { waitUntil: 'networkidle' });
+  await pwaPage.goto('https://finance.askcody.me/', { waitUntil: 'networkidle' });
   await pwaPage.evaluate(() => navigator.serviceWorker.ready);
   await pwaPage.reload({ waitUntil: 'networkidle' });
   await pwaPage.waitForFunction(() => Boolean(navigator.serviceWorker.controller), null, { timeout: 15_000 });

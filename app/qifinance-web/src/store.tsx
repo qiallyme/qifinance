@@ -9,10 +9,11 @@ import {
   Rule, Attachment, Statement, RecurringSchedule,
   Counterparty, AccountabilityObligation
 } from './types';
-import { QiFinanceAuthError, qifinanceApi } from './lib/qifinanceApi';
+import { QiFinanceAuthError, qifinanceApi, type FinanceState } from './lib/qifinanceApi';
 import { accountBalanceFromEntries } from './lib/financeMath';
 
 interface QiContextType {
+  recoveryState: FinanceState | null;
   financialAccounts: FinancialAccount[];
   ledgerAccounts: Account[];
   accounts: Account[];
@@ -381,6 +382,7 @@ export const QiProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   const [counterparties, setCounterparties] = useState<Counterparty[]>([]);
   const [obligations, setObligations] = useState<AccountabilityObligation[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [recoveryState, setRecoveryState] = useState<FinanceState | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const reportSyncError = (action: string, error: unknown) => {
@@ -389,7 +391,12 @@ export const QiProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     console.error(`[QiFi] ${action} failed:`, error);
   };
 
-  const applyApiState = (apiState: any) => {
+  const applyApiState = (apiState: FinanceState) => {
+    if (apiState.recoveryOnly || apiState.readOnly || apiState.balancesVerified === false) {
+      setRecoveryState(apiState);
+      return; // Never coerce unverified/null canonical balances into zero.
+    }
+    setRecoveryState(null);
     const mappedTxs = (apiState.transactions || []).map(mapApiTransaction);
     // Prefer the API's enriched projection: it carries transaction_id, which
     // raw journal lines do not, so related-record and report joins stay valid.
@@ -1246,6 +1253,7 @@ export const QiProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   return (
     <QiContext.Provider value={{
+      recoveryState,
       financialAccounts,
       ledgerAccounts: accounts,
       accounts,

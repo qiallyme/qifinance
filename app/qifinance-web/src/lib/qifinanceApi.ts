@@ -4,10 +4,9 @@
  */
 
 import { supabase } from './supabase';
+import { apiBaseUrl } from './deployment';
 
-const API_BASE_URL = import.meta.env.PROD
-  ? 'https://api.qially.com'
-  : import.meta.env.VITE_QIFINANCE_API_BASE_URL || 'http://localhost:8787';
+const API_BASE_URL = apiBaseUrl(import.meta.env.PROD, import.meta.env.VITE_QIFINANCE_API_BASE_URL);
 const AUTH_STORAGE_KEY = 'qifi_api_token';
 
 // Older builds accepted a provider secret in browser storage. The Worker now
@@ -229,6 +228,14 @@ export interface ReceiptProcessingResponse {
 }
 
 export interface FinanceState {
+  testRegister?: boolean;
+  mvpRegister?: boolean;
+  workspaceId?: string;
+  billSchedule?: {id:string;title:string;amount:number;due_date:string;cadence:string;status:string}[];
+  recoveryOnly?: boolean;
+  readOnly?: boolean;
+  balancesVerified?: boolean;
+  unavailable?: string[];
   financialAccounts: any[];
   ledgerAccounts: any[];
   accounts: any[];
@@ -309,6 +316,12 @@ export const qifinanceApi = {
     return requestJson('/api/finance/state', 'Failed to fetch finance state');
   },
 
+  async postCanonicalCash(input:{id:string;sourceAccountId:string;categoryAccountId:string;amount:string;date:string;description:string}): Promise<Transaction> {
+    return postJson("/api/finance/transactions", input, "QiFi cash entry failed");
+  },
+  async postCanonicalBill(input:{id:string;title:string;amount:string;dueDate:string;cadence:string}): Promise<unknown> {
+    return postJson("/api/finance/bills", input, "QiFi bill failed");
+  },
   async askAssistant(message: string, threadId?: string): Promise<AssistantResponse> {
     return postJson('/api/finance/assistant', { message, threadId }, 'QiFi Assistant request failed');
   },

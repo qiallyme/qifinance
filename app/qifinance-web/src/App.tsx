@@ -4,6 +4,9 @@ import { QiProvider, useQiStore } from './store';
 import { qifinanceApi } from './lib/qifinanceApi';
 import { LogOut, Menu, MessageCircle, X } from 'lucide-react';
 import { supabase } from './lib/supabase';
+import { authRedirectUrl } from './lib/deployment';
+import { workspaceMode } from './lib/workspaceMode';
+import CanonicalTestPanel from './components/CanonicalTestPanel';
 import { isDynamicImportError, lazyWithChunkRecovery, reloadLatestQiFiVersion } from './lib/chunkRecovery';
 
 function isJwt(token: string): boolean {
@@ -24,12 +27,7 @@ class WorkspaceErrorBoundary extends React.Component<{ children: React.ReactNode
 }
 
 function getAuthRedirectUrl(): string {
-  const configured = import.meta.env.VITE_AUTH_REDIRECT_URL?.trim();
-  if (configured) return configured.endsWith('/') ? configured : `${configured}/`;
-  if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-    return `${window.location.origin}/`;
-  }
-  return 'https://fi.qially.com/';
+  return authRedirectUrl(import.meta.env.PROD, window.location, import.meta.env.VITE_AUTH_REDIRECT_URL);
 }
 
 // Core Views
@@ -390,10 +388,41 @@ export default function App() {
     <HashRouter>
       <AuthGate>
         <QiProvider>
-          <SidebarAndNav />
+          <VerifiedWorkspace />
         </QiProvider>
       </AuthGate>
     </HashRouter>
+  );
+}
+
+function VerifiedWorkspace() {
+  const { recoveryState, isLoading, syncError, lastUpdatedAt, refreshData } = useQiStore();
+  const mode = workspaceMode({ recoveryState, isLoading, syncError, lastUpdatedAt });
+  if (mode === 'ready') return <SidebarAndNav />;
+  const retry = () => { void refreshData().catch(() => undefined); };
+  return (
+    <main className="min-h-screen bg-[#090a0f] text-zinc-100 font-sans p-4 sm:p-8">
+      <section className="mx-auto max-w-2xl border border-zinc-800 bg-zinc-900/70 rounded-2xl p-5 sm:p-8 space-y-5">
+        <h1 className="text-xl font-bold font-display">QiFi {mode === 'recovery' ? (recoveryState?.mvpRegister?'Cash & Bills':'Recovery Review') : mode === 'loading' ? 'Loading' : 'Unavailable'}</h1>
+        {mode === 'loading' ? <p role="status" className="text-sm text-zinc-300">Connecting to your verified finance records.</p> : mode === 'blocked' ?
+          <p role="alert" className="text-sm text-amber-200">Finance records could not be verified. No balances or transactions are being guessed.</p> :
+          <>
+            <p className="text-sm text-amber-200">{recoveryState?.testRegister ? "Synthetic recovery test. Archived transactions are not posted, and account balances have not been verified." : recoveryState?.mvpRegister ? "Your cash register and upcoming bills. Archived entries are not posted; account balances must be reconciled." : "Read-only recovery. Archived transactions are not posted, and account balances have not been verified."}</p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="border border-zinc-800 rounded-xl p-3"><strong>{recoveryState?.financialAccounts.length ?? 0}</strong><p className="text-xs text-zinc-400">Financial accounts mapped</p></div>
+              <div className="border border-zinc-800 rounded-xl p-3"><strong>{recoveryState?.ledgerAccounts.length ?? 0}</strong><p className="text-xs text-zinc-400">Chart accounts mapped</p></div>
+              <div className="border border-zinc-800 rounded-xl p-3"><strong>{recoveryState?.rawRows.length ?? 0}</strong><p className="text-xs text-zinc-400">Archived rows for review</p></div>
+            </div>
+            <h2 className="font-semibold text-sm">Accounts</h2>
+            <ul className="space-y-2 text-sm">{recoveryState?.financialAccounts.map(a => <li key={String(a.id)} className="flex justify-between gap-3 border-b border-zinc-800 py-2"><span>{String(a.name ?? 'Unnamed account')}</span><span className="text-zinc-400">Balance unverified</span></li>)}</ul>
+            {recoveryState && <CanonicalTestPanel state={recoveryState} refresh={refreshData} />}
+          </>
+        }
+        {syncError && <p className="text-xs text-rose-300" role="alert">Refresh failed. Please retry after the API connection is restored.</p>}
+        {mode !== 'loading' && <button type="button" onClick={retry} className="rounded-xl bg-emerald-400 px-4 py-2 font-semibold text-zinc-950">Retry connection</button>}
+        <button type="button" className="ml-2 text-sm text-zinc-400" onClick={()=>{void supabase.auth.signOut().then(()=>{qifinanceApi.clearAuthToken();window.location.reload();});}}>Sign out</button>
+      </section>
+    </main>
   );
 }
 
